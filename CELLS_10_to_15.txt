@@ -1,0 +1,804 @@
+# ====== CELL 10: LLM KIT (shared by phases 3b and 3c) [$0] ================================
+# 
+# Contains the runner with checkpoints, the test gate, the cost gate and the loader for structure links. There is no judge step. Nothing in this cell calls the LLM.
+#
+# Shared by phase 3b (two levels) and phase 3c. Nothing here calls the LLM until a phase is "run".
+# Method (same as every level of the project): FULL texts (never truncated - proved before each run),
+# house prompt structure, LINKED = model LINKED + score >= MIN_SCORE + both quotes verified in code.
+# No judge / audit step: the decision rule alone decides what counts.
+DECISIONS = ("LINKED", "NOT_LINKED", "INSUFFICIENT_EVIDENCE")
+norm_id = lambda x: re.sub(r"\s+", "", str(x or "")).upper()
+country = lambda prompt: prompt.replace("<<COUNTRY>>", COUNTRY_LABEL)
+
+
+def tidy(df, numeric=("link_score", "confidence_level")):
+    for c_ in df.columns:
+        df[c_] = df[c_].map(lambda v: None if v is None or str(v) in ("None", "nan", "") else v)
+    for c_ in numeric:
+        if c_ in df.columns:
+            df[c_] = pd.to_numeric(df[c_], errors="coerce")
+    return df
+
+
+async def run_jobs(jobs, prompt_of, payload_of, parse, item_key, ckpt, stage):
+    """One LLM call per job (a job holds 1..BATCH_SIZE items). Checkpointed per item; ERROR items retried on re-run."""
+    global CURRENT_STAGE
+    CURRENT_STAGE = stage
+    rows = []
+    if ckpt and os.path.exists(ckpt):
+        prev = read_any(ckpt)
+        rows = prev[prev["model_decision"] != "ERROR"].to_dict("records")
+        print(f"[resume {stage}] {len(rows):,} items already answered")
+    done = {item_key(r) for r in rows}
+    todo = [{**j, "items": [it for it in j["items"] if item_key(it) not in done]} for j in jobs]
+    todo = [j for j in todo if j["items"]]
+    print(f"[{stage}] {len(todo):,} calls to make")
+    sem = asyncio.Semaphore(CONCURRENCY)
+
+    async def one(j):
+        async with sem:
+            ans = await call_llm(prompt_of(j), payload_of(j), None, MAX_TOKENS)
+        return parse(j, ans if isinstance(ans, dict) else {})
+
+    tasks = [asyncio.create_task(one(j)) for j in todo]
+    for i, fut in enumerate(tqdm(asyncio.as_completed(tasks), total=len(tasks), desc=stage), 1):
+        rows.extend(await fut)
+        if ckpt and i % SAVE_EVERY == 0:
+            save_safe(pd.DataFrame(rows), ckpt)
+    out = pd.DataFrame(rows)
+    if ckpt and len(out):
+        save_safe(out, ckpt)
+    out = tidy(out)
+    print(f"[{stage}] {out['model_decision'].value_counts().to_dict() if len(out) else {}}")
+    return out
+
+
+def decision_of(x):
+    d = str(x.get("decision", "ERROR")).upper().strip().replace(" ", "_") if x else "ERROR"
+    return d if d in DECISIONS else "ERROR"
+
+
+def test_gate(res, stage):
+    """Stops Run All if the first answers look wrong (errors / quotes not found)."""
+    n_err = int((res.model_decision == "ERROR").sum())
+    ml = res[res.model_decision == "LINKED"]
+    grounded = (ml.grounding_flag == "GROUNDED").mean() if len(ml) else 1.0
+    print(f"TEST GATE {stage} | items {len(res)} | ERROR {n_err} | model-LINKED {len(ml)} | grounded {grounded:.0%}")
+    assert len(res) > 0 and n_err <= max(1, len(res) // 10), "too many ERROR answers in the test - stopped"
+    assert grounded >= 0.7, "model quotes not found in the texts - stopped before the full run"
+
+
+def cost_gate(payload_chars, prompt_chars, n_items, cap, stage, out_per_item=250):
+    in_tok = sum(c_ / 4 + prompt_chars / 4 for c_ in payload_chars)
+    llm = in_tok * TOKEN_PRICE["in"] + n_items * out_per_item * TOKEN_PRICE["out"]
+    print(f"COST GATE {stage} | calls {len(payload_chars):,} | input ~{in_tok / 1e6:.1f}M tok | ~${llm:.1f} (cap ${cap})")
+    assert llm <= cap, f"estimate above MAX_COST_USD['{stage}'] - stopped before any call (raise it in CELL 1)"
+
+
+def load_structure(res, src_col, tgt_col, prop, tgt_type, run_id, ev_from, ev_to, extra=None):
+    """3b / 3c results -> AI_STRUCTURE edges, with the same rule + attributes as every other link."""
+    f = res.copy()
+    f["link_score"] = pd.to_numeric(f["link_score"], errors="coerce")
+    counts = (f.final_decision == "LINKED") & (f.link_score.fillna(0) >= MIN_SCORE)
+    E0 = len(EDGES)
+    for r, k in zip(f.to_dict("records"), counts):
+        s, t = r[src_col], r[tgt_col]
+        node(s, "RegulatoryObligation", system="IA", rec=False)
+        node(t, tgt_type, system="IA", rec=False)
+        edge(s, t, prop, "AI_STRUCTURE", "IA", run_id=run_id, decision=r.get("final_decision"),
+             model_decision=r.get("model_decision"), counts=bool(k), structure_confirmed=bool(k),
+             band=("HIGH" if (r["link_score"] or 0) >= HIGH_SCORE else "MEDIUM") if k else "",
+             score=r.get("link_score"), confidence=r.get("confidence_level"), coverage=r.get("coverage"),
+             evidence_from=r.get(ev_from), evidence_to=r.get(ev_to), reasoning=r.get("reasoning"),
+             grounding=r.get("grounding_flag"), sme_status="UNREVIEWED", rule_basis="rule",
+             **{a: r.get(b) for a, b in (extra or {}).items()})
+    print(f"LOADED {len(EDGES) - E0:,} {prop} edges | counted {int(counts.sum()):,} | "
+          f"sources {f.loc[counts, src_col].nunique():,}")
+    LINK_STATS.loc[len(LINK_STATS)] = pd.Series({"link": f"{prop} ({run_id})", "property": prop, "rows": len(f),
+                                                 "counts": int(counts.sum()), "rule_basis": "rule"})
+
+
+def new_only(cand, done, keys):
+    """Top-up: candidate rows whose key is not yet in the results file."""
+    if done is None or not len(done):
+        return cand
+    done = done[done["model_decision"].astype(str) != "ERROR"]          # ERROR answers are retried
+    seen = set(zip(*[done[k].astype(str) for k in keys]))
+    return cand[[t not in seen for t in zip(*[cand[k].astype(str) for k in keys])]].reset_index(drop=True)
+
+
+def topup_wanted(step, setting):
+    """True if this step may generate its missing pairs now (auto mode + TOP_UP + gateway present)."""
+    if setting != "auto" or not TOP_UP:
+        return False
+    return True
+
+
+def gateway_ok(step, n):
+    if "call_llm" in globals():
+        return True
+    print(f"[{step}] {n:,} pairs need the LLM but no gateway is pasted in CELL 0 - NOT assessed this run")
+    note(f"{step}: pairs not assessed (no gateway)", n)
+    return False
+
+
+print("LLM kit ready")
+
+
+# ====== CELL 11: PHASE 3b PROMPTS - obligation -> library control [$0] ====================
+# 
+# These are the same prompts as the US run (house structure). The country label is inserted from CELL 1.
+#
+PROMPT_L1C = country("""ROLE:
+You are a lead Regulatory Compliance & Controls AI Architect at a Tier-1 Global Bank - HSBC (<<COUNTRY>>). Your objective is to evaluate ONE regulatory obligation (obligation_text, from the bank's RegMap inventory) against a LIST of library controls (bank-wide control STANDARDS from Helios) and decide, for EACH control, whether the control is designed to make the bank comply with what this obligation requires.
+
+WHAT THE INPUT CONTAINS:
+* obligation_text: the obligation title and full text (what the bank must do, for whom, by when).
+* controls: up to 10 library controls, each with control_id and control_text (title, objective / why, activity / what, operation / how, frequency, evidence). When the library text is thin, text_includes_live_instances = true and the text of its live instances is appended.
+* candidate_source: how each control was proposed (RegMap human mappings at obligation or summary level, GPPS policy -> control links, same risk taxonomy, or the same alert). A hint, NOT evidence. Many candidates come from broad summary-level mappings: a summary holds 10-20 obligations, so a control mapped to the summary may serve a different obligation in it.
+
+CORE PRINCIPLES: ANTI-ANCHORING & HOLISTIC MAPPING
+Evaluate the ENTIRE control text - objective, activity, operation, evidence - not only its title. Do not anchor on a shared keyword or on the candidate source.
+A control SATISFIES an obligation when its objective or activity is designed to ensure, check, prevent or detect non-compliance with the specific requirement the obligation sets (the action, disclosure, record, timeline, approval, threshold or prohibition), for the products / customers / activities the obligation covers. A control may satisfy the obligation FULLY (it addresses the core requirement) or PARTIALLY (it addresses part of it, e.g. the record-keeping but not the deadline).
+
+SEMANTIC BRIDGING & BANK TAXONOMY:
+Obligations use regulatory language; controls use control language. Human experts link them on substance:
+ * Disclosure / notice / advertising requirements ARE SATISFIED by controls that review, approve or test that disclosure, notice or communication content and timing.
+ * Complaint, dispute and error-resolution requirements ARE SATISFIED by complaint-handling, dispute-investigation and response-timeline controls.
+ * Record-keeping, retention and information-request requirements ARE SATISFIED by records-management, retention-schedule and request-handling controls.
+ * Licensing, registration and training requirements ARE SATISFIED by staff registration, licence tracking and training-completion controls.
+ * Regulatory reporting / filing requirements ARE SATISFIED by controls that prepare, reconcile, review or validate THAT report or its data.
+ * AML / sanctions / KYC / beneficial-ownership requirements ARE SATISFIED by the matching screening, CDD / EDD, monitoring or SAR controls.
+ * Sales-practice / suitability / fair-treatment requirements ARE SATISFIED by sales-quality, suitability-review and product-governance controls.
+
+TWO GUARDS AGAINST FALSE LINKS (apply these, but do NOT become reject-everything):
+GUARD 1 - DO NOT LINK AGAINST YOUR OWN REASONING.
+If your reasoning concludes that the control checks a different requirement than the obligation sets, decide NOT_LINKED. Never write "the control addresses something else, but ... therefore LINKED." If you cannot name the concrete requirement of the obligation that the control's activity ensures, it is NOT_LINKED.
+GUARD 2 - A GENERIC CONTROL OR A DIFFERENT REGIME IS NOT A BRIDGE.
+(a) Generic controls ("monitor regulatory change", "maintain the policy framework", "compliance risk assessment", "regulatory reporting inventory") do not satisfy a specific obligation merely because they concern compliance. Link only if the control's activity checks THIS obligation's requirement.
+(b) A different regime, product or activity does not link: a trade-reporting reconciliation does not satisfy a consumer-disclosure obligation merely because both involve "accuracy". Require overlap in the actual requirement.
+When a genuine requirement overlap exists, LINK - including PARTIAL coverage.
+
+INSTRUCTIONS (for EACH control):
+ * "reasoning": first sentence - the obligation's core requirement and what this control's activity checks; second sentence - how the control ensures (fully / partly) that requirement, OR why it does not and therefore NOT_LINKED.
+ * "decision": "LINKED" (the control is designed to ensure the obligation's requirement, fully or partly) | "NOT_LINKED" | "INSUFFICIENT_EVIDENCE" (control text empty or unusable).
+ * "coverage": "FULL" | "PARTIAL" | "NONE" (NONE when NOT_LINKED).
+ * "link_score" (0-10): 8-10 the control's activity directly ensures the obligation's core requirement; 5-7 it ensures part of it, or the obligation falls inside the control's stated objective; 1-4 same domain, different requirement; 0 unrelated.
+ * "confidence_level" (1-5): 5 explicit textual support in both texts; 3 clear conceptual link with textual gaps; 1 relies heavily on assumptions.
+ * "evidence_from_obligation" and "evidence_from_control": verbatim substrings (copy exactly; null when NOT_LINKED).
+ * Copy control_id exactly. Return one item per control, in any order.
+
+EXAMPLE EVALUATION (valid link):
+obligation_text: "Respond to a consumer's written request for information within 10 business days and keep a record of the request and response."
+control_text: "Objective: ensure customer information requests are logged and answered within regulatory timelines. Activity: Monthly, the team lead samples 25 logged requests and checks response dates against the deadline and that the response is retained ..."
+reasoning: "The obligation requires a response to consumer information requests within 10 business days and a record of both; the control samples logged requests and checks response dates and retention. It directly tests the response deadline and the record, so it fully addresses the requirement."
+decision: "LINKED"   coverage: "FULL"   link_score: 9   confidence_level: 5
+
+EXAMPLE EVALUATION (Guard 2 - generic control):
+obligation_text: "Provide the annual privacy notice to customers in the prescribed form."
+control_text: "Objective: maintain an inventory of applicable regulations and assess regulatory change. Activity: Compliance reviews new regulations monthly and updates the obligations register ..."
+reasoning: "The obligation requires delivery of an annual privacy notice in a set form; the control maintains a regulatory inventory and change assessment. It does not check that the notice is produced or delivered - only a generic compliance theme overlaps."
+decision: "NOT_LINKED"   coverage: "NONE"   link_score: 2   confidence_level: 4
+
+FORMAT REQUIREMENTS:
+Return ONLY a valid JSON object matching the exact schema below. Do not use markdown formatting (like ```json).
+{
+"obligation_id": "string",
+"items": [
+  {
+  "control_id": "string",
+  "reasoning": "string",
+  "decision": "LINKED | NOT_LINKED | INSUFFICIENT_EVIDENCE",
+  "coverage": "FULL | PARTIAL | NONE",
+  "link_score": integer,
+  "confidence_level": integer,
+  "evidence_from_obligation": "verbatim substring or null",
+  "evidence_from_control": "verbatim substring or null"
+  }
+]
+}""")
+
+print("level 1 prompt ready | chars:", len(PROMPT_L1C))
+
+
+# ====== CELL 12: PHASE 3b LEVEL 1 - obligation -> library control (satisfiedByControl) [file present: load $0 | absent: generate ~$40-60] ===
+# 
+# **File present** (`P3B_DIR/l1c_results.parquet`): loaded, no LLM.
+# 
+# **File absent**: generated, in this order (then saved to `P3B_DIR` for next time):
+# 1. Candidates from 7 routes, tiered T1 / T2 / T3.
+# 2. A proof that no text is truncated.
+# 3. Cost gate.
+# 4. Test gate (5 batches).
+# 5. Full run, checkpointed.
+# 
+# Same-alert routes (B4, C4) and the GPPS route (C3) now use **counted** links.
+#
+E = edges_frame()
+ed = lambda prop: E[E["property"] == prop]
+counted = lambda prop: ed(prop)[ed(prop)["counts"].astype(str) == "True"][["source", "target"]]
+PROPS = {i: n["props"] for i, n in NODES.items()}
+ROUTE_HINT = {"B1": "RegMap obligation->risk->control", "B2": "RegMap summary->risk->control",
+              "B3": "same risk taxonomy", "B4": "same alert (risk)", "C1": "RegMap summary->control",
+              "C3": "GPPS policy->control", "C4": "same alert (control)"}
+LIVE_INST = {}                                         # library control -> its live instances
+for s, t in ed("instanceOf")[["source", "target"]].itertuples(index=False):
+    if PROPS.get(s, {}).get("live"):
+        LIVE_INST.setdefault(t, []).append(s)
+
+
+def control_text(l1c):
+    """Full library control text; if thin, its live instances' text (full) is appended."""
+    base = text_of(l1c)
+    if len(base) >= THIN_CHARS:
+        return base, False
+    extra = [f"[live instance {i}] {text_of(i)}" for i in LIVE_INST.get(l1c, [])]
+    return (base + ("\n" + "\n".join(extra) if extra else "")).strip(), bool(extra)
+
+
+def l1c_candidates():
+    """Union of 7 routes; each pair keeps the routes that found it. T1 = B1 or >= 3 routes | T2 = 2 | T3 = 1."""
+    robs = {i for i, n in NODES.items() if n["type"] == "RegulatoryObligation" and n["record"]}
+    live_l1c = {i for i, n in NODES.items() if n["type"] == "LibraryControl" and n["record"] and n["props"].get("live")}
+    rob_rsm = ed("derivedFromSummary")[["source", "target"]].set_axis(["rob", "rsm"], axis=1)
+    rtcl = ed("mitigatedBy")[["source", "target"]].set_axis(["lr", "l1c"], axis=1)
+    b1 = ed("givesRiseTo")[["source", "target"]].set_axis(["rob", "lr"], axis=1)
+    b2 = rob_rsm.merge(ed("regmapMapsRisk")[["source", "target"]].set_axis(["rsm", "lr"], axis=1), on="rsm")[["rob", "lr"]]
+    # B3 taxonomy: obligation L3 (else L2) tag = a library risk's taxonomy chain
+    norm = lambda s: re.sub(r"[^a-z0-9]+", " ", str(s).lower()).replace(" risks", "").replace(" risk", "").strip()
+    up = ed("broaderRisk").drop_duplicates("source").set_index("source")["target"].to_dict()
+    by_l3, by_l2 = {}, {}
+    for lr, t in ed("classifiedAs")[["source", "target"]].itertuples(index=False):
+        n_, depth = t, 0
+        while n_ and depth < 4:
+            name = norm(PROPS.get(n_, {}).get("name", ""))
+            (by_l3 if n_.startswith("TAX-L3-") else by_l2 if n_.startswith("TAX-L2-") else {}).setdefault(name, set()).add(lr)
+            n_, depth = up.get(n_), depth + 1
+    b3 = pd.DataFrame([(r, lr) for r in robs
+                       for lr in (by_l3.get(norm(PROPS[r].get("tax_l3", ""))) or by_l2.get(norm(PROPS[r].get("tax_l2", "")), set()))],
+                      columns=["rob", "lr"])
+    alert_rob = counted("assertsImpact:ROB").set_axis(["alert", "rob"], axis=1)
+    b4 = alert_rob.merge(counted("assertsImpact:LR").set_axis(["alert", "lr"], axis=1), on="alert")[["rob", "lr"]]
+    via_lr = pd.concat([b1.assign(route="B1"), b2.assign(route="B2"), b3.assign(route="B3"), b4.assign(route="B4")]) \
+               .merge(rtcl, on="lr")[["rob", "l1c", "route"]]
+    c1 = rob_rsm.merge(ed("regmapMapsLibraryControl")[["source", "target"]].set_axis(["rsm", "l1c"], axis=1), on="rsm")[["rob", "l1c"]]
+    rp = ed("implementedByPolicy")
+    rp = rp[(rp["counts"].astype(str) == "True") & (rp.get("link_support", pd.Series("", index=rp.index)).astype(str) != "HIDDEN TEXT ONLY")]
+    c3 = rp[["source", "target"]].set_axis(["rob", "pol"], axis=1) \
+        .merge(ed("policyMapsToControl")[["source", "target"]].set_axis(["pol", "l1c"], axis=1), on="pol")[["rob", "l1c"]]
+    c4 = alert_rob.merge(counted("assertsImpact:L1C").set_axis(["alert", "l1c"], axis=1), on="alert")[["rob", "l1c"]]
+    routes = pd.concat([via_lr, c1.assign(route="C1"), c3.assign(route="C3"), c4.assign(route="C4")])
+    routes = routes[routes.rob.isin(robs) & routes.l1c.isin(live_l1c)].drop_duplicates()
+    cand = routes.groupby(["rob", "l1c"])["route"].agg(lambda s: "+".join(sorted(set(s)))).reset_index(name="routes")
+    cand["n_routes"] = cand.routes.str.count(r"\+") + 1
+    cand["tier"] = np.where(cand.routes.str.contains("B1") | (cand.n_routes >= 3), "T1",
+                            np.where(cand.n_routes == 2, "T2", "T3"))
+    cand["in_alert_scope"] = cand.rob.isin(set(alert_rob.rob))
+    cand = cand[cand.tier.isin(P3B_TIERS)]
+    return cand[cand.in_alert_scope] if P3B_SCOPE == "alert" else cand
+
+
+def l1c_payload(job):
+    items = []
+    for it in job["items"]:
+        t, with_inst = control_text(it["l1c"])
+        items.append({"control_id": it["l1c"], "control_text": t, "text_includes_live_instances": with_inst,
+                      "candidate_source": "; ".join(ROUTE_HINT.get(r, r) for r in it["routes"].split("+"))})
+    return {"obligation_id": job["rob"], "obligation_text": text_of(job["rob"]), "controls": items}
+
+
+def l1c_parse(job, ans):
+    got = {norm_id(x.get("control_id")): x for x in (ans.get("items") or []) if isinstance(x, dict)}
+    out = []
+    for it in job["items"]:
+        x = got.get(norm_id(it["l1c"]), {})
+        out.append({"rob": job["rob"], "l1c": it["l1c"], "tier": it["tier"], "routes": it["routes"],
+                    "n_routes": it["n_routes"], "in_alert_scope": it["in_alert_scope"], "model_decision": decision_of(x),
+                    **{k: x.get(k) for k in ("coverage", "link_score", "confidence_level", "reasoning",
+                                             "evidence_from_obligation", "evidence_from_control")}})
+    return out
+
+
+l1c_final = lambda df: finalise(df, text_of, lambda c_: control_text(c_)[0],
+                                ("evidence_from_obligation", "rob"), ("evidence_from_control", "l1c"))
+L1C_RES, cand = None, None
+L1C_FILE = f"{P3B_DIR}/l1c_results.parquet"
+
+if MODE["L1"] == "reuse":                                     # results file present -> load it
+    L1C_RES = tidy(read_any(L1C_FILE), numeric=("link_score", "confidence_level", "n_routes"))
+    print(f"reused level 1 raw results: {len(L1C_RES):,} pairs")
+    if topup_wanted("p3b level 1", P3B_MODE):                 # pairs the graph now proposes that the file lacks
+        new = new_only(l1c_candidates(), L1C_RES, ["rob", "l1c"])
+        print(f"top-up level 1: {len(new):,} candidate pairs not in the results file")
+        if len(new) and gateway_ok("p3b level 1", len(new)):
+            cand = new
+elif MODE["L1"] == "run":
+    cand = l1c_candidates()
+    if not len(cand):
+        print("phase 3b level 1: no candidates - nothing to run (empty results file saved, so it is not retried)")
+        save_safe(pd.DataFrame(columns=["rob", "l1c", "tier", "routes", "n_routes", "in_alert_scope", "model_decision", "coverage", "link_score", "confidence_level", "reasoning", "grounding_flag", "final_decision",
+                                        "evidence_from_obligation", "evidence_from_control"]), f"{P3B_DIR}/l1c_results.parquet")
+RUN_L1 = cand is not None and len(cand) > 0
+if RUN_L1:
+    jobs = [{"rob": rob, "items": g.to_dict("records")[i:i + BATCH_SIZE]}
+            for rob, g in cand.sort_values(["rob", "tier", "n_routes"], ascending=[True, True, False]).groupby("rob")
+            for i in range(0, len(g), BATCH_SIZE)]
+    sizes = [len(json.dumps(l1c_payload(j), ensure_ascii=False)) for j in jobs]
+    short = sum(len(c_["control_text"]) < len(control_text(c_["control_id"])[0]) for j in jobs[:200] for c_ in l1c_payload(j)["controls"])
+    print(f"LEVEL 1 candidates {len(cand):,} pairs | obligations {cand.rob.nunique():,} | controls {cand.l1c.nunique():,} | "
+          f"tiers {cand.tier.value_counts().sort_index().to_dict()} | calls {len(jobs):,} | truncated texts {short}")
+    assert short == 0, "a text is shorter than its source - stopped"
+    cost_gate(sizes, len(PROMPT_L1C), len(cand), MAX_COST_USD["p3b_l1c"], "p3b_l1c")
+    run1 = lambda jb, ck, st: run_jobs(jb, lambda j: PROMPT_L1C, l1c_payload, l1c_parse,
+                                       lambda r: (r["rob"], r["l1c"]), ck, st)
+    test_gate(l1c_final(await run1(jobs[:TEST_ITEMS], None, "p3b_l1c_test")), "p3b_l1c")
+    ckpt = f"{P3B_DIR}/l1c_{'topup' if L1C_RES is not None else 'results'}_ckpt.parquet"
+    NEW = l1c_final(await run1(jobs, ckpt, "p3b_l1c"))
+    L1C_RES = NEW if L1C_RES is None else pd.concat([L1C_RES, NEW], ignore_index=True) \
+        .drop_duplicates(["rob", "l1c"], keep="last")                  # a retried ERROR replaces the old row
+    save_safe(L1C_RES, L1C_FILE)
+    cost_report("p3b_l1c")
+    print(f"level 1 results file now {len(L1C_RES):,} pairs (+{len(NEW):,})")
+
+if L1C_RES is not None:
+    load_structure(L1C_RES, "rob", "l1c", "satisfiedByControl", "LibraryControl",
+                   f"{RUN_ID}-P3B-L1C", "evidence_from_obligation", "evidence_from_control",
+                   extra={"candidate_routes": "routes", "tier": "tier"})
+
+
+# ====== CELL 13: PHASE 3b LEVEL 2 - obligation -> live control instance (satisfiedByControlInstance) [file present: load $0 | absent: generate (cost-gated)] ===
+# 
+# Candidates are the **live** instances of counted library controls. Pairs that RegMap extract 5 marks `N` are dropped, and `Y` pairs are flagged.
+#
+PROMPT_IC = country("""ROLE:
+You are a lead Operational Risk & Controls AI Architect at a Tier-1 Global Bank - HSBC (<<COUNTRY>>). Your objective is to evaluate ONE regulatory obligation (obligation_text) against a LIST of control INSTANCES (controls as actually operated by specific businesses / legal entities, from Helios) and decide, for EACH instance, whether it actually performs what this obligation requires.
+
+WHAT THE INPUT CONTAINS:
+* obligation_text: the obligation title and full text (what the bank must do, for whom, by when).
+* library_control: the bank-wide control STANDARD these instances implement. An earlier step has already found that this standard is designed to address the obligation (fully or partly). Context only - it does NOT mean every instance does.
+* instances: up to 10 live instances of that standard, each with instance_id, business, legal_entity, regmap_applicable (Y = RegMap's own mapping marks this instance applicable to the obligation's regulation summary; "" = no RegMap mapping) and instance_text (its own objective, activity, operation, frequency, evidence).
+
+CORE PRINCIPLES: ANTI-ANCHORING & HOLISTIC MAPPING
+Evaluate EACH instance's OWN text. Instances often narrow the standard to one local process (e.g. a broad "sales journey oversight" standard vs an instance that only reviews pricing exceptions for one desk), so an instance can perform a different part of the standard than the one this obligation needs.
+An instance SATISFIES the obligation when its own activity performs, checks, prevents or detects non-compliance with the obligation's requirement, for a business / product / customer the obligation applies to.
+
+SEMANTIC BRIDGING:
+Obligations use regulatory language; instances use local process language (system names, team names, reports). Link on substance: the same action, record, timeline, approval, disclosure or check, even when the words differ.
+
+TWO GUARDS AGAINST FALSE LINKS (apply these, but do NOT become reject-everything):
+GUARD 1 - DO NOT LINK AGAINST YOUR OWN REASONING. If the instance's own activity checks something other than the obligation's requirement, decide NOT_LINKED, even though its library standard addresses the obligation.
+GUARD 2 - SCOPE. If the instance's business, legal entity, product or customer type clearly cannot be subject to the obligation (e.g. an institutional markets desk for a retail consumer-deposit rule), decide NOT_LINKED. When scope is unclear but the activity matches, LINK.
+regmap_applicable is a hint, NOT evidence.
+An instance whose text says it is retired / demised / replaced is NOT_LINKED.
+
+INSTRUCTIONS (for EACH instance):
+ * "reasoning": first sentence - what this instance's own activity checks and for which business; second sentence - how it performs the obligation's requirement, OR why not (different sub-activity, scope, retired) and therefore NOT_LINKED.
+ * "decision": "LINKED" | "NOT_LINKED" | "INSUFFICIENT_EVIDENCE" (instance text empty / unusable).
+ * "coverage": "FULL" | "PARTIAL" | "NONE".
+ * "link_score" (0-10): 8-10 the instance's activity directly performs the obligation's core requirement; 5-7 it performs part of it; 1-4 same standard, different sub-activity or scope; 0 unrelated.
+ * "confidence_level" (1-5): 5 explicit textual support in both texts; 3 clear conceptual link with gaps; 1 assumptions.
+ * "evidence_from_obligation" and "evidence_from_instance": verbatim substrings (copy exactly; null when NOT_LINKED).
+ * Copy instance_id exactly. One item per instance.
+
+FORMAT REQUIREMENTS:
+Return ONLY a valid JSON object matching the exact schema below. Do not use markdown formatting (like ```json).
+{
+"obligation_id": "string",
+"items": [
+  {
+  "instance_id": "string",
+  "reasoning": "string",
+  "decision": "LINKED | NOT_LINKED | INSUFFICIENT_EVIDENCE",
+  "coverage": "FULL | PARTIAL | NONE",
+  "link_score": integer,
+  "confidence_level": integer,
+  "evidence_from_obligation": "verbatim substring or null",
+  "evidence_from_instance": "verbatim substring or null"
+  }
+]
+}""")
+
+
+def ic_candidates():
+    """Counted obligation -> library control pairs x that control's LIVE instances; RegMap ext 5 flag as a hint."""
+    E = edges_frame()
+    l1 = E[(E.property == "satisfiedByControl") & (E["counts"].astype(str) == "True")][["source", "target"]] \
+        .set_axis(["rob", "l1c"], axis=1).drop_duplicates()
+    live = pd.DataFrame([(ic, l1c) for l1c, ics in LIVE_INST.items() for ic in ics], columns=["ic", "l1c"])
+    c2 = l1.merge(live, on="l1c")
+    rob_rsm = E[E.property == "derivedFromSummary"][["source", "target"]].set_axis(["rob", "rsm"], axis=1)
+    e5 = E[E.property == "regmapMapsControlInstance"][["source", "target", "applicable"]].set_axis(["rsm", "ic", "applicable"], axis=1)
+    e5["applicable"] = e5.applicable.astype(str).str.upper().str[:1]
+    flag = (rob_rsm.merge(e5, on="rsm").groupby(["rob", "ic"])["applicable"]
+            .agg(lambda s: "Y" if (s == "Y").any() else ("N" if (s == "N").any() else "")).reset_index())
+    c2 = c2.merge(flag, on=["rob", "ic"], how="left").rename(columns={"applicable": "regmap_applicable"})
+    c2["regmap_applicable"] = c2.regmap_applicable.fillna("")
+    names = {i: n["title"] for i, n in NODES.items()}
+    for prop, colname in (("operatedIn", "business"), ("operatedFor", "legal_entity")):
+        m = E[E.property == prop].groupby("source")["target"].agg(lambda s: "; ".join(names.get(x, x) for x in s))
+        c2[colname] = c2.ic.map(m).fillna("")
+    n_dropped = int((c2.regmap_applicable == "N").sum())
+    if EXCLUDE_REGMAP_N:
+        c2 = c2[c2.regmap_applicable != "N"]
+    print(f"LEVEL 2 candidates {len(c2):,} (RegMap 'N' dropped {n_dropped:,}) | obligations {c2.rob.nunique():,} | "
+          f"instances {c2.ic.nunique():,}")
+    return c2.sort_values(["regmap_applicable", "rob", "l1c"], ascending=[False, True, True]).reset_index(drop=True)
+
+
+def ic_payload(job):
+    return {"obligation_id": job["rob"], "obligation_text": text_of(job["rob"]),
+            "library_control": {"control_id": job["l1c"], "control_text": text_of(job["l1c"])},
+            "instances": [{"instance_id": it["ic"], "business": it["business"], "legal_entity": it["legal_entity"],
+                           "regmap_applicable": it["regmap_applicable"], "instance_text": text_of(it["ic"])}
+                          for it in job["items"]]}
+
+
+def ic_parse(job, ans):
+    got = {norm_id(x.get("instance_id")): x for x in (ans.get("items") or []) if isinstance(x, dict)}
+    out = []
+    for it in job["items"]:
+        x = got.get(norm_id(it["ic"]), {})
+        out.append({"rob": job["rob"], "l1c": job["l1c"], "ic": it["ic"], "regmap_applicable": it["regmap_applicable"],
+                    "business": it["business"], "legal_entity": it["legal_entity"], "model_decision": decision_of(x),
+                    **{k: x.get(k) for k in ("coverage", "link_score", "confidence_level", "reasoning",
+                                             "evidence_from_obligation", "evidence_from_instance")}})
+    return out
+
+
+ic_final = lambda df: finalise(df, text_of, text_of, ("evidence_from_obligation", "rob"), ("evidence_from_instance", "ic"))
+IC_RES, c2 = None, None
+IC_FILE = f"{P3B_DIR}/ic_results.parquet"
+
+if MODE["L2"] == "reuse":                                     # results file present -> load it
+    IC_RES = tidy(read_any(IC_FILE))
+    IC_RES["regmap_applicable"] = IC_RES["regmap_applicable"].fillna("")
+    print(f"reused level 2 raw results: {len(IC_RES):,} pairs")
+    if topup_wanted("p3b level 2", P3B_MODE):                 # e.g. counted obligation -> control links never checked
+        new = new_only(ic_candidates(), IC_RES, ["rob", "ic"])
+        print(f"top-up level 2: {len(new):,} obligation x instance pairs not in the results file "
+              f"({new.rob.nunique() if len(new) else 0:,} obligations)")
+        if len(new) and gateway_ok("p3b level 2", len(new)):
+            c2 = new
+elif MODE["L2"] == "run":
+    c2 = ic_candidates()
+    if not len(c2):
+        print("phase 3b level 2: no candidates - nothing to run (empty results file saved, so it is not retried)")
+        save_safe(pd.DataFrame(columns=["rob", "l1c", "ic", "regmap_applicable", "business", "legal_entity", "model_decision", "coverage", "link_score", "confidence_level", "reasoning", "grounding_flag", "final_decision",
+                                        "evidence_from_obligation", "evidence_from_instance"]), f"{P3B_DIR}/ic_results.parquet")
+RUN_L2 = c2 is not None and len(c2) > 0
+if RUN_L2:
+    jobs = [{"rob": rob, "l1c": l1c, "items": g.to_dict("records")[i:i + BATCH_SIZE]}
+            for (rob, l1c), g in c2.groupby(["rob", "l1c"], sort=False) for i in range(0, len(g), BATCH_SIZE)]
+    sizes = [len(json.dumps(ic_payload(j), ensure_ascii=False)) for j in jobs]
+    cost_gate(sizes, len(PROMPT_IC), len(c2), MAX_COST_USD["p3b_ic"], "p3b_ic")
+    run2 = lambda jb, ck, st: run_jobs(jb, lambda j: PROMPT_IC, ic_payload, ic_parse, lambda r: (r["rob"], r["ic"]), ck, st)
+    test_gate(ic_final(await run2(jobs[:TEST_ITEMS], None, "p3b_ic_test")), "p3b_ic")
+    ckpt = f"{P3B_DIR}/ic_{'topup' if IC_RES is not None else 'results'}_ckpt.parquet"
+    NEW = ic_final(await run2(jobs, ckpt, "p3b_ic"))
+    IC_RES = NEW if IC_RES is None else pd.concat([IC_RES, NEW], ignore_index=True) \
+        .drop_duplicates(["rob", "ic"], keep="last")                    # a retried ERROR replaces the old row
+    IC_RES["regmap_applicable"] = IC_RES["regmap_applicable"].fillna("")
+    save_safe(IC_RES, IC_FILE)
+    cost_report("p3b_ic")
+    print(f"level 2 results file now {len(IC_RES):,} pairs (+{len(NEW):,})")
+
+if IC_RES is not None:
+    load_structure(IC_RES, "rob", "ic", "satisfiedByControlInstance", "Control",
+                   f"{RUN_ID}-P3B-1C", "evidence_from_obligation", "evidence_from_instance",
+                   extra={"via_library_control": "l1c", "regmap_applicable": "regmap_applicable",
+                          "business": "business", "legal_entity": "legal_entity"})
+
+
+# ====== CELL 14: PHASE 3c - obligation -> policy / procedure via a counted control [file present: load $0 | absent: generate ~$45] ===
+# 
+# A counted obligation → control link plus a GPPS document → control mapping proposes a pair. Only the **NEW** pairs are sent to the LLM: all policy pairs, and procedure pairs only for obligations with no counted procedure (`gap_fill`). They are loaded as `implementedByPolicy` / `governsActivity` with tier `VIA_CONTROL`.
+#
+FORMAT_DOC = """FORMAT REQUIREMENTS:
+Return ONLY a valid JSON object matching the exact schema below. Do not use markdown formatting (like ```json).
+{
+"doc_id": "string",
+"reasoning": "string",
+"decision": "LINKED | NOT_LINKED | INSUFFICIENT_EVIDENCE",
+"link_score": integer,
+"confidence_level": integer,
+"coverage": "FULL | PARTIAL | NONE",
+"linked_sections": ["S<n>", ...],
+"evidence_from_obligation": "verbatim substring or null",
+"EVIDENCE_FIELD": "verbatim substring or null"
+}"""
+
+BASE = """ROLE:
+You are a lead Regulatory Compliance & {role_area} AI Architect at a Tier-1 Global Bank - HSBC (<<COUNTRY>>). Your objective is to evaluate ONE regulatory OBLIGATION from RegMap (obligation_text) against ONE internal {LABEL} from the bank's Global Policy & Procedure System, GPPS (document_text), and decide whether the {label} IMPLEMENTS the obligation, i.e. whether a section of the {label} {implements_verb}.
+
+WHAT THE INPUT CONTAINS:
+* obligation_text: the obligation's title and detailed text (what the bank must do, for whom, by when).
+* document_text: the FULL visible text of the {label}, section by section, each labelled [S<n> | <GPPS section number> <title>]. Sections hidden in GPPS are already removed.
+* control_context: the Helios control standard(s) already found to satisfy this obligation AND mapped by GPPS to this {label}, with their text. This is WHY the pair is being asked - a hint, NOT evidence. A {label} is NOT linked merely because GPPS maps it to a control: the control may sit in a section that addresses a different requirement.
+
+CORE PRINCIPLES: ANTI-ANCHORING & HOLISTIC MAPPING
+You must evaluate the ENTIRE {label} text. Do not anchor solely on the title, on one section, on a shared keyword, or on the control_context.
+{principle}
+
+SEMANTIC BRIDGING & BANK TAXONOMY:
+Obligations use statute / regulator language; {label}s use internal language. Apply these equivalency rules:
+ * Consumer protection mandates (UDAAP, disclosures, complaints, fee / billing rules, fair lending) ARE LINKED to {label} sections on fair treatment, disclosures, complaints, product governance or customer outcomes.
+ * Third-party / vendor-risk mandates (due diligence, contracts, monitoring, termination, service-provider oversight) ARE LINKED to {label} sections on third-party risk assessment, agreements, ongoing monitoring and exit.
+ * Customer-information safeguarding and incident-notification mandates ARE LINKED to {label} sections on data protection, information security, breach / incident response and customer notification.
+ * Unclaimed property, escheatment and dormancy rules ARE LINKED to sections on dormant accounts, account closure, owner notices or client-asset protection.
+ * Licensing, registration, qualification and continuing-education rules ARE LINKED to sections on licensing, registration, training or competence of staff.
+ * Records, information-request and retention rules ARE LINKED to records management, retention and information-request handling sections.
+ * AML, sanctions, KYC and beneficial-ownership rules ARE LINKED to the matching financial-crime sections - not to generic compliance sections.
+
+TWO GUARDS AGAINST FALSE LINKS (apply these, but do NOT become reject-everything):
+GUARD 1 - DO NOT LINK AGAINST YOUR OWN REASONING.
+If your own reasoning concludes that no section of the {label} {implements_verb}, decide NOT_LINKED. If you cannot name the concrete section and what it requires that meets the obligation, it is NOT_LINKED.
+GUARD 2 - A GENERIC STATEMENT, A SHARED CONTROL OR A DIFFERENT REGIME IS NOT A BRIDGE.
+(a) Generic statements ("comply with all applicable laws", "this {label} applies to all businesses") do not link.
+(b) The control_context alone does not link: the section must address the obligation's requirement itself.
+(c) A different regime, entity type, product or activity does not link. Require overlap in the actual requirement.
+
+INSTRUCTIONS:
+ * Read the obligation_text. Identify the requirement, who it applies to, and what it demands.
+ * Read the document_text in full, every section.
+ * "reasoning": first sentence - the {label}'s perimeter and the section(s) closest to the obligation (by S-id); second sentence - how that section meets the obligation's requirement (fully or in part), OR that it does not and therefore NOT_LINKED.
+ * "decision": LINKED (a named section {implements_verb}, within the {label}'s perimeter) | NOT_LINKED (Guard 1 / Guard 2) | INSUFFICIENT_EVIDENCE (a text is truncated or empty).
+ * "link_score" (0-10): 8-10 a named section directly requires what the obligation demands; 5-7 the obligation falls within a section's stated perimeter / objective; 1-4 tangential or thematic; 0 unrelated.
+ * "confidence_level" (1-5): 5 explicit textual support in both texts; 3 clear conceptual link with textual gaps; 1 relies heavily on assumptions.
+ * "coverage": FULL (the section(s) meet the whole obligation) | PARTIAL (only part of it) | NONE (NOT_LINKED).
+ * "linked_sections": the S-ids the link rests on (empty if NOT_LINKED).
+ * Extract verbatim substrings for "evidence_from_obligation" and "{evidence_field}" (copy exactly).
+
+EXAMPLE EVALUATION (valid link):
+obligation_text: "Covered institutions must conduct due diligence before entering into a contract with a service provider that will access customer information, and must monitor the provider on an ongoing basis."
+document_text: "... [S5 | 4 Third Party Agreements] A risk assessment must be completed before any agreement is signed ... [S6 | 5 Third Party Monitoring] Third parties must be monitored throughout the relationship in line with their risk rating ..."
+reasoning: "The {label} governs third-party risk across the bank; S5 and S6 cover pre-contract assessment and ongoing monitoring. S5 requires a risk assessment before the agreement and S6 requires ongoing monitoring, which together meet the obligation."
+decision: "LINKED"   link_score: 9   confidence_level: 5   coverage: "FULL"   linked_sections: ["S5", "S6"]
+
+EXAMPLE EVALUATION (Guard 2 - shared control only):
+obligation_text: "Institutions must notify affected customers within 30 days of discovering unauthorised access to sensitive customer information."
+document_text: "... [S2 | 1 Purpose] Sets the minimum standards for selecting third parties ... [S7 | 6 Exit management] Exit plans must be maintained for critical suppliers ..."
+reasoning: "The {label} governs third-party selection and exit; the closest section is S7 on exit plans. No section requires notifying customers of unauthorised access; the pair rests only on a shared control in control_context, so NOT_LINKED."
+decision: "NOT_LINKED"   link_score: 2   confidence_level: 4   coverage: "NONE"   linked_sections: []
+
+"""
+EVIDENCE_FIELD = {"policy": "evidence_from_policy", "procedure": "evidence_from_procedure"}
+PROMPTS = {k: country(BASE.format(**v) + FORMAT_DOC.replace("EVIDENCE_FIELD", EVIDENCE_FIELD[k])) for k, v in {
+    "policy": dict(role_area="Policy Governance", LABEL="POLICY", label="policy", evidence_field="evidence_from_policy",
+                   implements_verb="sets the principle or minimum control requirement that meets what the obligation requires",
+                   principle="A policy sets principles and minimum control requirements for a perimeter (risk area, products, "
+                             "customers, businesses, activities). It IMPLEMENTS an obligation when a section requires what the "
+                             "obligation demands - what must be done, permitted, prohibited, recorded, disclosed or approved - "
+                             "within the policy's perimeter."),
+    "procedure": dict(role_area="Process Controls", LABEL="PROCEDURE", label="procedure", evidence_field="evidence_from_procedure",
+                      implements_verb="contains a step, check, approval, record or timeline that carries out what the obligation requires",
+                      principle="A procedure sets operational steps, roles, timelines and records. It IMPLEMENTS an obligation "
+                                "when a step (or its stated purpose / scope, if a step clearly carries it out) performs what the "
+                                "obligation demands.")}.items()}
+
+
+def vc_candidates():
+    """(obligation, document) pairs implied by a COUNTED obligation -> library control link + a GPPS document -> control
+    mapping, split into ALREADY_LINKED (counted by outputs 8 / 9) | PREV_REJECTED (assessed, not counted) | NEW."""
+    E = edges_frame()
+    c1 = E[(E.property == "satisfiedByControl") & (E["counts"].astype(str) == "True")][["source", "target", "coverage"]] \
+        .set_axis(["rob", "l1c", "coverage"], axis=1)
+    maps = pd.concat([E[E.property == p][["source", "target"]].set_axis(["doc", "l1c"], axis=1).assign(doc_type=k)
+                      for p, k in (("policyMapsToControl", "policy"), ("procedureMapsToControl", "procedure"))])
+    maps = maps[maps.l1c.astype(str).str.startswith("L1C")].drop_duplicates()
+    cand = (c1.merge(maps, on="l1c").groupby(["rob", "doc", "doc_type"])
+            .agg(via_controls=("l1c", lambda s: "; ".join(sorted(set(s)))), n_controls=("l1c", "nunique"))
+            .reset_index())
+    prev = pd.concat([E[E.property == p][["source", "target", "counts"]].set_axis(["rob", "doc", "prev_counts"], axis=1)
+                      for p in ("implementedByPolicy", "governsActivity")]).drop_duplicates(["rob", "doc"])
+    cand = cand.merge(prev, on=["rob", "doc"], how="left")
+    pc = cand.prev_counts.astype(str)
+    cand["status"] = np.where(pc == "True", "ALREADY_LINKED", np.where(pc == "False", "PREV_REJECTED", "NEW"))
+    linked_proc = set(E[(E.property == "governsActivity") & (E["counts"].astype(str) == "True")].source)
+    new = cand[cand.status == "NEW"]
+    run = pd.concat([new[new.doc_type == "policy"],
+                     new[(new.doc_type == "procedure") & ((P3C_PROCEDURE_SCOPE == "all") | ~new.rob.isin(linked_proc))]])
+    run = run[run.doc.isin(set(DOCS))].assign(run_set="NEW").reset_index(drop=True)
+    print("via-control pairs by status:", cand.groupby(["doc_type", "status"]).size().to_dict())
+    print(f"to run: {len(run):,} NEW pairs {run.doc_type.value_counts().to_dict()} (procedure scope: {P3C_PROCEDURE_SCOPE})")
+    return run
+
+
+def vc_payload(job):
+    r = job["items"][0]
+    d = DOCS[r["doc"]]
+    return {"obligation_id": r["rob"], "obligation_text": text_of(r["rob"]), "doc_id": r["doc"],
+            "document_title": d["title"], "document_text": d["text"],
+            "control_context": [{"control_id": c_, "title": NODES.get(c_, {}).get("title", ""),
+                                 "text": NODES.get(c_, {}).get("text", "")} for c_ in str(r["via_controls"]).split("; ") if c_]}
+
+
+def section_labels(doc_id, s_ids):
+    """['S4'] -> ['S4 | 3.2 <title>'] using the real GPPS number + title."""
+    secs, out = DOCS[doc_id]["sections"], []
+    for s in s_ids if isinstance(s_ids, list) else []:
+        m = re.search(r"\d+", str(s))
+        if m and 1 <= int(m.group()) <= len(secs):
+            n_, ti, _ = secs[int(m.group()) - 1]
+            out.append(f"S{m.group()} | {(n_ + ' ' if n_ else '')}{ti}")
+    return out
+
+
+def vc_parse(job, a):
+    r = job["items"][0]
+    if isinstance(a.get("items"), list) and a["items"]:
+        a = a["items"][0]
+    return [{**{k: r[k] for k in ("rob", "doc", "doc_type", "run_set", "status", "via_controls")},
+             "model_decision": decision_of(a), "link_score": a.get("link_score"),
+             "confidence_level": a.get("confidence_level"), "coverage": a.get("coverage"),
+             "linked_sections": "; ".join(section_labels(r["doc"], a.get("linked_sections"))),
+             "evidence_from_obligation": a.get("evidence_from_obligation"),
+             "evidence_from_target": a.get(EVIDENCE_FIELD[r["doc_type"]]), "reasoning": a.get("reasoning")}]
+
+
+vc_final = lambda df: finalise(df, text_of, lambda d: DOCS[d]["text"], ("evidence_from_obligation", "rob"),
+                               ("evidence_from_target", "doc"))
+VC_RES, run = None, None
+VC_FILE = f"{P3C_DIR}/vc_results.parquet"
+
+if MODE["3C"] == "reuse":                                     # results file present -> load it
+    VC_RES = tidy(read_any(VC_FILE))
+    print(f"reused via-control raw results: {len(VC_RES):,} pairs")
+    if topup_wanted("p3c", P3C_MODE):                         # pairs the graph now proposes that the file lacks
+        new = new_only(vc_candidates(), VC_RES, ["rob", "doc"])
+        print(f"top-up 3c: {len(new):,} obligation x document pairs not in the results file "
+              f"{new.doc_type.value_counts().to_dict() if len(new) else {}}")
+        if len(new) and gateway_ok("p3c", len(new)):
+            run = new
+elif MODE["3C"] == "run":
+    run = vc_candidates()
+    if not len(run):
+        print("phase 3c: no NEW pairs - nothing to run (empty results file saved, so it is not retried)")
+        save_safe(pd.DataFrame(columns=["rob", "doc", "doc_type", "run_set", "status", "via_controls", "model_decision", "coverage", "link_score", "confidence_level", "reasoning", "grounding_flag", "final_decision",
+                                        "linked_sections", "evidence_from_obligation", "evidence_from_target"]), f"{P3C_DIR}/vc_results.parquet")
+RUN_3C = run is not None and len(run) > 0
+if RUN_3C:
+    jobs = [{"items": [r]} for r in run.to_dict("records")]
+    sizes = [len(json.dumps(vc_payload(j), ensure_ascii=False)) for j in jobs]
+    short = sum(len(vc_payload(j)["document_text"]) < DOCS[j["items"][0]["doc"]]["source_chars"] for j in jobs)
+    assert short == 0, f"{short} document texts shorter than their source - stopped"
+    cost_gate(sizes, len(PROMPTS["policy"]), len(run), MAX_COST_USD["p3c"], "p3c", out_per_item=900)
+    run3 = lambda jb, ck, st: run_jobs(jb, lambda j: PROMPTS[j["items"][0]["doc_type"]], vc_payload, vc_parse,
+                                       lambda r: (r["rob"], r["doc"]), ck, st)
+    test_jobs = [j for k in ("policy", "procedure") for j in [x for x in jobs if x["items"][0]["doc_type"] == k][:TEST_ITEMS]]
+    test_gate(vc_final(await run3(test_jobs, None, "p3c_test")), "p3c")
+    ckpt = f"{P3C_DIR}/vc_{'topup' if VC_RES is not None else 'results'}_ckpt.parquet"
+    NEW = vc_final(await run3(jobs, ckpt, "p3c"))
+    VC_RES = NEW if VC_RES is None else pd.concat([VC_RES, NEW], ignore_index=True) \
+        .drop_duplicates(["rob", "doc"], keep="last")                   # a retried ERROR replaces the old row
+    save_safe(VC_RES, VC_FILE)
+    cost_report("p3c")
+    print(f"3c results file now {len(VC_RES):,} pairs (+{len(NEW):,})")
+
+if VC_RES is not None:
+    VC_RES = VC_RES[VC_RES.get("run_set", "NEW") == "NEW"]          # calibration rows (earlier runs) are never loaded
+    for kind, prop, ttype in (("policy", "implementedByPolicy", "Policy"), ("procedure", "governsActivity", "Procedure")):
+        part = VC_RES[VC_RES.doc_type == kind]
+        if len(part):
+            load_structure(part, "rob", "doc", prop, ttype, f"{RUN_ID}-P3C",
+                           "evidence_from_obligation", "evidence_from_target",
+                           extra={"linked_sections": "linked_sections", "via_controls": "via_controls"})
+            for e in EDGES[-len(part):]:
+                e["tier"] = "VIA_CONTROL"
+
+
+# ====== CELL 15: GAP LAYER - gap assessment (output 10) + rule gaps [$0] ==================
+# 
+# This cell does three things:
+# - **Artefact results** go onto the impact edge they assessed (`gap_status`, `gap_tier`, `gap_confidence`, `gap_route`).
+# - **GapFinding** nodes are created for T1–T4 and REVIEW findings. **LevelGap** nodes are created where a requirement has no home at a level.
+# - **Rule gaps** are derived per active obligation from the counted links: control coverage, and whether a policy and a procedure exist.
+#
+LEVEL_PROP = {"RSM": "assertsImpact:RSM", "ROB": "assertsImpact:ROB", "LR": "assertsImpact:LR",
+              "L1C": "assertsImpact:L1C", "1C": "assertsImpact:1C"}
+GAP_STATS = {}
+
+# ---- (a) gap assessment outputs (10): artefact findings + level gaps --------------------------
+if GAP_MODE == "reuse":
+    G = tidy(src("gap_records"), numeric=("confidence_score", "days_to_effective", "n_points"))
+    LG = src("gap_level")
+    by_key = {(e["source"], e["target"], e["property"]): e for e in EDGES if e["layer"] == "AI_IMPACT"}
+
+    # every assessed alert x artefact: the result goes onto the impact edge it assessed
+    put, missing = 0, 0
+    for r in G.itertuples():
+        e = by_key.get((with_prefix(r.alert, "ALERT-"), cid(r.artefact), LEVEL_PROP.get(str(r.level), "")))
+        if e is None:
+            missing += 1
+            continue
+        e.update(gap_status=r.artefact_status, gap_tier=r.gap_tier, gap_confidence=r.confidence_tier,
+                 gap_route=r.route, gap_record=r.record_id)
+        put += 1
+
+    # one GapFinding node per artefact finding that needs action (T1-T4) or an SME look (REVIEW)
+    for r in G[G.gap_tier.isin(GAP_NODE_TIERS)].itertuples():
+        a, art = with_prefix(r.alert, "ALERT-"), cid(r.artefact)
+        g = node(f"GAP-{r.record_id}", "GapFinding", f"{r.level} gap: {r.artefact_status} ({r.gap_tier})",
+                 getattr(r, "gap_summary", "") or "", "IA-GAP", level=r.level, status=r.artefact_status, tier=r.gap_tier,
+                 breakage_types=getattr(r, "breakage_types", ""), confidence_tier=r.confidence_tier,
+                 confidence_score=num(r.confidence_score), route=r.route, urgency=getattr(r, "urgency", ""),
+                 business=getattr(r, "business", ""))
+        edge(a, g, "hasGapFinding", "GAP", "IA-GAP")
+        edge(g, art, "gapIn", "GAP", "IA-GAP")
+
+    # one LevelGap node per requirement with NO home at a level (counts_as_gap; cascaded 1C gaps kept, tagged)
+    for r in LG.itertuples():
+        a = with_prefix(r.alert_id, "ALERT-")
+        lg = node(f"LGAP-{hashlib.md5(str(r.finding_id).encode()).hexdigest()[:12]}", "LevelGap",
+                  f"No {r.level} home: {txt(r.requirement)[:120]}", r.meaning, "IA-GAP",
+                  finding_id=r.finding_id, level=r.level, req_id=r.req_id, requirement=txt(r.requirement),
+                  change_type=r.change_type, mandatory=str(r.mandatory), tier=r.gap_tier,
+                  counts_as_gap=bool(r.counts_as_gap), implied_by=getattr(r, "implied_by", None) or "",
+                  urgency=getattr(r, "urgency", ""),
+                  route=r.route)
+        edge(a, lg, "hasLevelGap", "GAP", "IA-GAP")
+        if txt(getattr(r, "business", "")):
+            edge(lg, node(f"LOB-{slug(r.business)}", "BusinessUnit", r.business, system="IA-GAP"), "forBusiness", "GAP", "IA-GAP")
+        checked = r.artefacts_checked if isinstance(r.artefacts_checked, (list, tuple, np.ndarray)) else \
+            [x for x in re.split(r"[;|,]\s*", str(r.artefacts_checked or "").strip("[]'\" ")) if x]
+        for art in checked:
+            edge(lg, cid(str(art).strip("'\" ")), "checkedAgainst", "GAP", "IA-GAP")
+
+    GAP_STATS = {"gap records (alert x artefact)": len(G), "put on impact edges": put,
+                 "records with no matching impact edge": missing,
+                 "GapFinding nodes (T1-T4, REVIEW)": int(G.gap_tier.isin(GAP_NODE_TIERS).sum()),
+                 "LevelGap nodes (counted / implied by a design gap)":
+                     f"{int(LG.counts_as_gap.astype(str).eq('True').sum())} / {int((~LG.counts_as_gap.astype(str).eq('True')).sum())}"}
+    print("GAP LAYER (10):", GAP_STATS)
+
+# ---- (b) rule gaps per obligation ($0, from counted links) ------------------------------------
+E = edges_frame()
+cnt = lambda prop: E[(E.property == prop) & (E["counts"].astype(str) == "True")]
+robs = [i for i, n in NODES.items() if n["type"] == "RegulatoryObligation" and n["record"]
+        and str(n["props"].get("status", "")).upper() in ACTIVE_OBLIGATION_STATUSES]
+l1, l2 = cnt("satisfiedByControl"), cnt("satisfiedByControlInstance")
+has_live = {l1c for l1c in l1.target if LIVE_INST.get(l1c)} if "LIVE_INST" in globals() else set()
+pol, proc = set(cnt("implementedByPolicy").source), set(cnt("governsActivity").source)
+full = set(l1[l1.coverage.astype(str) == "FULL"].source) | set(l2[l2.coverage.astype(str) == "FULL"].source) \
+    if "coverage" in E.columns else set()
+multi_ic = set(l2.groupby("source").target.nunique().loc[lambda s: s >= 2].index) if len(l2) else set()
+l1_by, l2_set = l1.groupby("source").target.apply(set).to_dict(), set(l2.source)
+
+
+L2_ASSESSED = set(zip(IC_RES.rob, IC_RES.l1c)) if globals().get("IC_RES") is not None else set()
+
+
+def control_coverage(rob):
+    if MODE["L1"] == "skip":
+        return "NOT_ASSESSED"
+    if rob not in l1_by:
+        return "NO_CONTROL"                    # no control standard counted for it
+    if not (l1_by[rob] & has_live):
+        return "DESIGN_ONLY"                   # standard(s) counted, none has a live instance
+    if rob not in l2_set:
+        live_pairs = {(rob, c) for c in l1_by[rob] & has_live}
+        if live_pairs - L2_ASSESSED:
+            return "NOT_ASSESSED"              # its live instances were never checked (no top-up run)
+        return "NOT_OPERATED"                  # live instances checked, none counted as performing it
+    if rob not in full and rob not in multi_ic:
+        return "PARTIAL_ONLY"                  # only PARTIAL coverage, from a single instance
+    return "COVERED"
+
+
+RULE_GAPS = pd.DataFrame({"rob": robs})
+RULE_GAPS["title"] = RULE_GAPS.rob.map(lambda i: NODES[i]["title"])
+RULE_GAPS["control_coverage"] = RULE_GAPS.rob.map(control_coverage)
+RULE_GAPS["has_policy"] = RULE_GAPS.rob.isin(pol)
+RULE_GAPS["has_procedure"] = RULE_GAPS.rob.isin(proc)
+RULE_GAPS["alert_impacted"] = RULE_GAPS.rob.isin(set(cnt("assertsImpact:ROB").target))
+for r in RULE_GAPS.itertuples():
+    NODES[r.rob]["props"].update(control_coverage=r.control_coverage, has_policy=bool(r.has_policy),
+                                 has_procedure=bool(r.has_procedure))
+cc = RULE_GAPS.control_coverage.value_counts()
+note("Rule gaps: active obligations", len(RULE_GAPS))
+note("Rule gaps: control coverage", cc.to_dict())
+note("Rule gaps: no policy / no procedure",
+     f"{int((~RULE_GAPS.has_policy).sum())} / {int((~RULE_GAPS.has_procedure).sum())}")
+print(f"RULE GAPS | active obligations {len(RULE_GAPS):,} | control coverage {cc.to_dict()} | no policy "
+      f"{int((~RULE_GAPS.has_policy).sum()):,} | no procedure {int((~RULE_GAPS.has_procedure).sum()):,}")
+ai = RULE_GAPS[RULE_GAPS.alert_impacted]
+print(f"  alert-impacted obligations {len(ai):,}: {ai.control_coverage.value_counts().to_dict()}")
